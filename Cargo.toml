@@ -1,6 +1,6 @@
 [package]
 name = "rustedwall"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Fond d'écran vidéo animé, ultra léger, pour Windows 11"
 

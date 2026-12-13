@@ -4,7 +4,7 @@
 //! - Une vidéo en boucle par écran, décodée par le GPU (Media Foundation + Direct3D 11).
 //! - Affichée derrière les icônes du bureau.
 //! - Menu dans la zone de notification : choix de la vidéo par écran, règle de pause, démarrage auto.
-//! - Réglages : %APPDATA%\Rustedwall\config.txt — bibliothèque : Vidéos\Rustedwall.
+//! - Réglages dans %APPDATA%\Rustedwall\config.txt, vidéos dans Vidéos\Rustedwall.
 
 use std::path::{Path, PathBuf};
 use windows::core::*;
@@ -159,7 +159,7 @@ fn save_config(c: &Config) {
         PauseMode::Fullscreen => "fullscreen",
         PauseMode::Never => "never",
     };
-    let mut s = String::from("# Rustedwall — réglages (modifiables depuis le menu de l'icône)\n");
+    let mut s = String::from("# Réglages de Rustedwall. Le plus simple est de les changer depuis le menu de l'icône.\n");
     s += &format!("pause | {mode}\n");
     for (dev, path) in &c.screens {
         s += &format!("ecran | {dev} | {path}\n");
@@ -441,33 +441,57 @@ unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i3
 
 // ---------------------------------------------------------------- icône et menu
 
-/// Icône dessinée à la volée (carré rouille arrondi + triangle « lecture »), pas de fichier externe.
+/// Couleur (r, g, b, a) au point (u, v) de l'icône, coordonnées 0..1.
+/// Carré arrondi bleu nuit en dégradé, soleil orangé, deux montagnes claires.
+fn icon_sample(u: f32, v: f32) -> (f32, f32, f32, f32) {
+    let rad = 0.24;
+    let cx = u.clamp(rad, 1.0 - rad);
+    let cy = v.clamp(rad, 1.0 - rad);
+    if ((u - cx).powi(2) + (v - cy).powi(2)).sqrt() > rad {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    // ciel : indigo en haut, violet rosé en bas
+    let mut c = (lerp(0.20, 0.62, v), lerp(0.22, 0.32, v), lerp(0.55, 0.62, v));
+    // soleil
+    if ((u - 0.66).powi(2) + (v - 0.36).powi(2)).sqrt() < 0.15 {
+        c = (1.0, 0.72, 0.30);
+    }
+    // montagne arrière, puis avant
+    let back = 0.48 + (u - 0.70).abs() * 0.9;
+    let front = 0.40 + (u - 0.34).abs() * 1.05;
+    if v > back {
+        c = (0.78, 0.80, 0.93);
+    }
+    if v > front {
+        c = (0.97, 0.97, 1.0);
+    }
+    (c.0, c.1, c.2, 1.0)
+}
+
+/// Icône dessinée à la volée (suréchantillonnage 4×4 pour des bords lisses), pas de fichier externe.
 unsafe fn make_icon() -> HICON {
     let s = GetSystemMetrics(SM_CXSMICON).max(16);
     let n = s as usize;
     let mut px = vec![0u32; n * n];
-    let r = n as f32 * 0.22;
+    const SS: usize = 4;
     for y in 0..n {
         for x in 0..n {
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let cx = fx.clamp(r, n as f32 - r);
-            let cy = fy.clamp(r, n as f32 - r);
-            let d = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
-            let cov = (r - d + 0.5).clamp(0.0, 1.0);
-            if cov <= 0.0 {
-                continue;
+            let (mut r, mut g, mut b, mut a) = (0.0, 0.0, 0.0, 0.0);
+            for sy in 0..SS {
+                for sx in 0..SS {
+                    let u = (x as f32 + (sx as f32 + 0.5) / SS as f32) / n as f32;
+                    let v = (y as f32 + (sy as f32 + 0.5) / SS as f32) / n as f32;
+                    let (cr, cg, cb, ca) = icon_sample(u, v);
+                    r += cr * ca;
+                    g += cg * ca;
+                    b += cb * ca;
+                    a += ca;
+                }
             }
-            // dégradé rouille
-            let t = fy / n as f32;
-            let (rr, gg, bb) = (0xC8 as f32 - 40.0 * t, 0x5A as f32 - 20.0 * t, 0x1E as f32 - 6.0 * t);
-            // triangle de lecture
-            let (tx0, tx1) = (n as f32 * 0.38, n as f32 * 0.72);
-            let half = (tx1 - fx) / (tx1 - tx0) * n as f32 * 0.21;
-            let inside = fx >= tx0 && fx <= tx1 && (fy - n as f32 / 2.0).abs() <= half;
-            let (cr, cg, cb) = if inside { (255.0, 244.0, 235.0) } else { (rr, gg, bb) };
-            let a = (cov * 255.0) as u32;
-            let pm = |c: f32| ((c * cov) as u32).min(255);
-            px[y * n + x] = (a << 24) | (pm(cr) << 16) | (pm(cg) << 8) | pm(cb);
+            let k = 1.0 / (SS * SS) as f32;
+            let q = |c: f32| ((c * k * 255.0).round() as u32).min(255);
+            px[y * n + x] = (q(a) << 24) | (q(r) << 16) | (q(g) << 8) | q(b);
         }
     }
     let color = CreateBitmap(s, s, 1, 32, Some(px.as_ptr() as _));
@@ -479,7 +503,6 @@ unsafe fn make_icon() -> HICON {
     let _ = DeleteObject(HGDIOBJ(mask.0));
     icon
 }
-
 unsafe fn tray(add: bool, balloon: Option<&str>) {
     let a = app();
     let mut nid = NOTIFYICONDATAW {
@@ -491,7 +514,7 @@ unsafe fn tray(add: bool, balloon: Option<&str>) {
         hIcon: a.icon,
         ..Default::default()
     };
-    for (i, c) in "Rustedwall — fond animé".encode_utf16().take(127).enumerate() {
+    for (i, c) in "Rustedwall : fond d'écran animé".encode_utf16().take(127).enumerate() {
         nid.szTip[i] = c;
     }
     if let Some(text) = balloon {
@@ -537,8 +560,8 @@ unsafe fn video_submenu(base: usize, current: Option<&str>, videos: &[PathBuf]) 
     if !videos.is_empty() || current.is_some() {
         let _ = AppendMenuW(sub, MF_SEPARATOR, 0, None);
     }
-    append(sub, base + 1, "Choisir un fichier…", false);
-    append(sub, base, "Aucun (fond Windows)", current.is_none());
+    append(sub, base + 1, "Autre vidéo du PC…", false);
+    append(sub, base, "Fond Windows d'origine", current.is_none());
     sub
 }
 
@@ -554,27 +577,22 @@ unsafe fn show_menu() {
     for (i, s) in scr.iter().enumerate() {
         let cur = video_for(&s.device);
         let sub = video_submenu(ID_SCREEN_BASE * (i + 1), cur.as_deref(), &videos);
-        let label = format!(
-            "Écran {}{} — {}×{}{}",
-            i + 1,
-            if s.primary { " (principal)" } else { "" },
-            s.rect.right - s.rect.left,
-            s.rect.bottom - s.rect.top,
-            cur.as_deref().map(|c| format!(" : {}", file_label(Path::new(c)))).unwrap_or_default()
-        );
+        let name = if s.primary { "Écran principal".to_string() } else { format!("Écran {}", i + 1) };
+        let what = cur.as_deref().map(|c| file_label(Path::new(c))).unwrap_or_else(|| "fond Windows".into());
+        let label = format!("{name} : {what}");
         let t = wide(&label);
         let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(t.as_ptr()));
     }
     if scr.len() > 1 {
         let sub = video_submenu(ID_SCREEN_BASE * (ALL_SCREENS + 1), None, &videos);
-        let t = wide("Tous les écrans");
+        let t = wide("Même vidéo sur tous les écrans");
         let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(t.as_ptr()));
     }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
 
     let pause = CreatePopupMenu().unwrap();
-    append(pause, ID_PAUSE_FOCUS, "Quand une application a le focus", false);
-    append(pause, ID_PAUSE_FULLSCREEN, "Seulement en plein écran (jeux, vidéos)", false);
+    append(pause, ID_PAUSE_FOCUS, "Dès qu'une fenêtre est active", false);
+    append(pause, ID_PAUSE_FULLSCREEN, "Seulement en plein écran (jeux, films)", false);
     append(pause, ID_PAUSE_NEVER, "Jamais", false);
     let sel = match a.config.pause {
         PauseMode::Focus => ID_PAUSE_FOCUS,
@@ -582,11 +600,11 @@ unsafe fn show_menu() {
         PauseMode::Never => ID_PAUSE_NEVER,
     };
     let _ = CheckMenuRadioItem(pause, ID_PAUSE_FOCUS as u32, ID_PAUSE_NEVER as u32, sel as u32, MF_BYCOMMAND.0);
-    let t = wide("Mise en pause automatique");
+    let t = wide("Pause automatique");
     let _ = AppendMenuW(menu, MF_POPUP, pause.0 as usize, PCWSTR(t.as_ptr()));
-    append(menu, ID_MANUAL_PAUSE, "Mettre en pause", a.manual_pause);
+    append(menu, ID_MANUAL_PAUSE, if a.manual_pause { "Reprendre la lecture" } else { "Mettre en pause" }, false);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-    append(menu, ID_OPEN_FOLDER, "Ouvrir le dossier des vidéos", false);
+    append(menu, ID_OPEN_FOLDER, "Ajouter des vidéos (ouvre le dossier)", false);
     append(menu, ID_STARTUP, "Lancer avec Windows", startup_enabled());
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     append(menu, ID_QUIT, "Quitter", false);
@@ -829,7 +847,7 @@ fn main() {
         let _ = library_dir();
         tray(true, None);
         if app().config.screens.is_empty() {
-            tray(false, Some("Clique sur l'icône Rustedwall pour choisir un fond animé par écran."));
+            tray(false, Some("Clique sur cette icône pour choisir le fond de chaque écran."));
         }
         rebuild_walls();
         let _hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);

@@ -1,6 +1,6 @@
 # Rustedwall
 
-Fond d'écran vidéo animé pour Windows 11, écrit en Rust. Une alternative ultra légère à Lively Wallpaper.
+Fond d'écran vidéo animé pour Windows 11, écrit en Rust. Pensé comme une alternative très légère à Lively Wallpaper.
 
 - Une vidéo en boucle par écran, décodée par la carte graphique (Media Foundation + Direct3D 11).
 - Affichée derrière les icônes du bureau.
@@ -22,11 +22,11 @@ Pour le retirer : `Desinstaller.bat` (tes vidéos et tes réglages sont conserv�
 
 Clique sur l'icône Rustedwall dans la zone de notification (en bas à droite) :
 
-- **Écran 1, Écran 2…** : choisir la vidéo de chaque écran, ou « Aucun » pour revenir au fond Windows.
-- **Tous les écrans** : la même vidéo partout.
-- **Choisir un fichier…** : n'importe quelle vidéo du PC (elle est copiée dans la bibliothèque).
-- **Mise en pause automatique** : quand une appli a le focus, seulement en plein écran, ou jamais.
-- **Mettre en pause**, **Ouvrir le dossier des vidéos**, **Lancer avec Windows**, **Quitter**.
+- **Écran principal, Écran 2…** : la vidéo de chaque écran. « Fond Windows d'origine » remet ton fond habituel.
+- **Même vidéo sur tous les écrans** : une seule vidéo partout.
+- **Autre vidéo du PC…** : n'importe quelle vidéo, copiée au passage dans ta bibliothèque.
+- **Pause automatique** : dès qu'une fenêtre est active, seulement en plein écran, ou jamais.
+- **Mettre en pause / Reprendre la lecture**, **Ajouter des vidéos**, **Lancer avec Windows**, **Quitter**.
 
 Relancer `Rustedwall.exe` (menu Démarrer) quand il tourne déjà ouvre ce menu.
 
