@@ -1,11 +1,11 @@
 [package]
-name = "rustedwall"
-version = "1.0.1"
+name = "backloop"
+version = "1.1.0"
 edition = "2021"
 description = "Fond d'écran vidéo animé, ultra léger, pour Windows 11"
 
 [[bin]]
-name = "Rustedwall"
+name = "Backloop"
 path = "src/main.rs"
 
 [dependencies]

@@ -1,4 +1,4 @@
-# Rustedwall
+# Backloop
 
 Fond d'écran vidéo animé pour Windows 11, écrit en Rust. Pensé comme une alternative très légère à Lively Wallpaper.
 
@@ -10,17 +10,17 @@ Fond d'écran vidéo animé pour Windows 11, écrit en Rust. Pensé comme une al
 
 ## Installer
 
-1. Télécharge `Rustedwall.zip` dans la dernière [release](../../releases/latest).
+1. Télécharge `Backloop.zip` dans la dernière [release](../../releases/latest).
 2. Décompresse-le et double-clique sur `Installer.bat`.
 
-Rustedwall est copié dans `%LOCALAPPDATA%\Programs\Rustedwall`, ajouté au menu Démarrer et lancé avec Windows.
+Backloop est copié dans `%LOCALAPPDATA%\Programs\Backloop`, ajouté au menu Démarrer et lancé avec Windows.
 Aucun droit administrateur n'est nécessaire.
 
 Pour le retirer : `Desinstaller.bat` (tes vidéos et tes réglages sont conservés).
 
 ## Utiliser
 
-Clique sur l'icône Rustedwall dans la zone de notification (en bas à droite) :
+Clique sur l'icône Backloop dans la zone de notification (en bas à droite) :
 
 - **Écran principal, Écran 2…** : la vidéo de chaque écran. « Fond Windows d'origine » remet ton fond habituel.
 - **Même vidéo sur tous les écrans** : une seule vidéo partout.
@@ -28,7 +28,7 @@ Clique sur l'icône Rustedwall dans la zone de notification (en bas à droite) :
 - **Pause automatique** : dès qu'une fenêtre est active, seulement en plein écran, ou jamais.
 - **Mettre en pause / Reprendre la lecture**, **Ajouter des vidéos**, **Lancer avec Windows**, **Quitter**.
 
-Relancer `Rustedwall.exe` (menu Démarrer) quand il tourne déjà ouvre ce menu.
+Relancer `Backloop.exe` (menu Démarrer) quand il tourne déjà ouvre ce menu.
 
 Formats : mp4, mkv, webm, mov, wmv, avi, m4v (ceux que Windows sait lire). Une vidéo en 1080p consomme moins qu'une 4K.
 
@@ -36,9 +36,9 @@ Formats : mp4, mkv, webm, mov, wmv, avi, m4v (ceux que Windows sait lire). Une v
 
 | Quoi | Où |
 |---|---|
-| Programme | `%LOCALAPPDATA%\Programs\Rustedwall\Rustedwall.exe` |
-| Bibliothèque de vidéos | `Vidéos\Rustedwall` |
-| Réglages | `%APPDATA%\Rustedwall\config.txt` |
+| Programme | `%LOCALAPPDATA%\Programs\Backloop\Backloop.exe` |
+| Bibliothèque de vidéos | `Vidéos\Backloop` |
+| Réglages | `%APPDATA%\Backloop\config.txt` |
 
 ## Compiler
 
@@ -47,4 +47,4 @@ rustup default stable-x86_64-pc-windows-gnu   # ou msvc
 cargo build --release
 ```
 
-L'exe est dans `target\release\Rustedwall.exe`. Pour une release, copier l'exe dans `installeur\` et zipper le dossier.
+L'exe est dans `target\release\Backloop.exe`. Pour une release, copier l'exe dans `installeur\` et zipper le dossier.

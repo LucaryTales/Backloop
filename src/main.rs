@@ -1,10 +1,10 @@
 #![windows_subsystem = "windows"]
-//! Rustedwall : fond d'écran vidéo animé, ultra léger, pour Windows 11.
+//! Backloop : fond d'écran vidéo animé, ultra léger, pour Windows 11.
 //!
 //! - Une vidéo en boucle par écran, décodée par le GPU (Media Foundation + Direct3D 11).
 //! - Affichée derrière les icônes du bureau.
 //! - Menu dans la zone de notification : choix de la vidéo par écran, règle de pause, démarrage auto.
-//! - Réglages dans %APPDATA%\Rustedwall\config.txt, vidéos dans Vidéos\Rustedwall.
+//! - Réglages dans %APPDATA%\Backloop\config.txt, vidéos dans Vidéos\Backloop.
 
 use std::path::{Path, PathBuf};
 use windows::core::*;
@@ -25,7 +25,7 @@ use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const APP_NAME: &str = "Rustedwall";
+const APP_NAME: &str = "Backloop";
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_SHOW_MENU: u32 = WM_APP + 2;
 const WM_FILE_CHOSEN: u32 = WM_APP + 3;
@@ -159,7 +159,7 @@ fn save_config(c: &Config) {
         PauseMode::Fullscreen => "fullscreen",
         PauseMode::Never => "never",
     };
-    let mut s = String::from("# Réglages de Rustedwall. Le plus simple est de les changer depuis le menu de l'icône.\n");
+    let mut s = String::from("# Réglages de Backloop. Le plus simple est de les changer depuis le menu de l'icône.\n");
     s += &format!("pause | {mode}\n");
     for (dev, path) in &c.screens {
         s += &format!("ecran | {dev} | {path}\n");
@@ -190,7 +190,7 @@ const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 fn startup_enabled() -> bool {
     unsafe {
         let mut size = 0u32;
-        RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Rustedwall"), RRF_RT_REG_SZ, None, None, Some(&mut size)).is_ok()
+        RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Backloop"), RRF_RT_REG_SZ, None, None, Some(&mut size)).is_ok()
     }
 }
 
@@ -199,9 +199,9 @@ fn set_startup(on: bool) {
         if on {
             let exe = std::env::current_exe().unwrap_or_default();
             let val = wide(&format!("\"{}\" --attendre", exe.display()));
-            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Rustedwall"), REG_SZ.0, Some(val.as_ptr() as _), (val.len() * 2) as u32);
+            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Backloop"), REG_SZ.0, Some(val.as_ptr() as _), (val.len() * 2) as u32);
         } else {
-            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Rustedwall"));
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Backloop"));
         }
     }
 }
@@ -252,7 +252,7 @@ unsafe fn attach(hwnd: HWND, r: &RECT) {
 unsafe fn create_wall(dev: &str, r: RECT, path: &str) -> Result<Wall> {
     let a = app();
     let (w, h) = (r.right - r.left, r.bottom - r.top);
-    let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("RustedwallWall"), w!("Rustedwall"), WS_POPUP, r.left, r.top, w, h, None, None, a.hinst, None)?;
+    let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("BackloopWall"), w!("Backloop"), WS_POPUP, r.left, r.top, w, h, None, None, a.hinst, None)?;
     let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
     SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS).0 as isize);
     attach(hwnd, &r);
@@ -393,7 +393,7 @@ fn is_shell_window(h: HWND) -> bool {
                 | "XamlExplorerHostIslandWindow"
                 | "Windows.UI.Core.CoreWindow"
                 | "ControlCenterWindow"
-                | "RustedwallMsg"
+                | "BackloopMsg"
                 | "#32768"
         )
 }
@@ -514,7 +514,7 @@ unsafe fn tray(add: bool, balloon: Option<&str>) {
         hIcon: a.icon,
         ..Default::default()
     };
-    for (i, c) in "Rustedwall : fond d'écran animé".encode_utf16().take(127).enumerate() {
+    for (i, c) in "Backloop : fond d'écran animé".encode_utf16().take(127).enumerate() {
         nid.szTip[i] = c;
     }
     if let Some(text) = balloon {
@@ -522,7 +522,7 @@ unsafe fn tray(add: bool, balloon: Option<&str>) {
         for (i, c) in text.encode_utf16().take(255).enumerate() {
             nid.szInfo[i] = c;
         }
-        for (i, c) in "Rustedwall".encode_utf16().enumerate() {
+        for (i, c) in "Backloop".encode_utf16().enumerate() {
             nid.szInfoTitle[i] = c;
         }
         nid.dwInfoFlags = NIIF_NONE;
@@ -570,7 +570,7 @@ unsafe fn show_menu() {
     let videos = library_videos();
     let scr = screens();
     let menu = CreatePopupMenu().unwrap();
-    let title = wide("Rustedwall");
+    let title = wide("Backloop");
     let _ = AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, PCWSTR(title.as_ptr()));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
 
@@ -756,10 +756,10 @@ unsafe extern "system" fn wall_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _mutex = CreateMutexW(None, true, w!("Rustedwall_SingleInstance"));
+        let _mutex = CreateMutexW(None, true, w!("Backloop_SingleInstance"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
             // Déjà lancé : on ouvre simplement son menu.
-            if let Ok(h) = FindWindowW(w!("RustedwallMsg"), None) {
+            if let Ok(h) = FindWindowW(w!("BackloopMsg"), None) {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
                 let _ = PostMessageW(h, WM_SHOW_MENU, WPARAM(0), LPARAM(0));
             }
@@ -771,7 +771,7 @@ fn main() {
             return;
         }
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
-        let procs: [(PCWSTR, WNDPROC); 2] = [(w!("RustedwallMsg"), Some(msg_proc)), (w!("RustedwallWall"), Some(wall_proc))];
+        let procs: [(PCWSTR, WNDPROC); 2] = [(w!("BackloopMsg"), Some(msg_proc)), (w!("BackloopWall"), Some(wall_proc))];
         for (name, proc_) in procs {
             let wc = WNDCLASSW {
                 lpfnWndProc: proc_,
@@ -782,7 +782,7 @@ fn main() {
             };
             RegisterClassW(&wc);
         }
-        let msg_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, w!("RustedwallMsg"), w!("Rustedwall"), WS_POPUP, 0, 0, 0, 0, None, None, hinst, None).unwrap();
+        let msg_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, w!("BackloopMsg"), w!("Backloop"), WS_POPUP, 0, 0, 0, 0, None, None, hinst, None).unwrap();
 
         // Au démarrage de Windows, attendre que le bureau soit prêt (30 s max).
         for _ in 0..60 {
