@@ -40,6 +40,9 @@ const ID_MANUAL_PAUSE: usize = 110;
 const ID_OPEN_FOLDER: usize = 120;
 const ID_STARTUP: usize = 130;
 const ID_QUIT: usize = 140;
+const ID_LANG_AUTO: usize = 150;
+const ID_LANG_FR: usize = 151;
+const ID_LANG_EN: usize = 152;
 const ID_SCREEN_BASE: usize = 1000; // 1000 * (écran + 1) + 0 = aucun, + 1 = parcourir, + 10.. = vidéos
 
 #[implement(IMFMediaEngineNotify)]
@@ -52,6 +55,22 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
 }
 
 #[derive(Clone, Copy, PartialEq)]
+enum Lang {
+    Fr,
+    En,
+}
+
+/// Texte dans la langue choisie (menu), sinon celle de Windows : français si Windows est en français, anglais sinon.
+fn t(fr: &'static str, en: &'static str) -> &'static str {
+    let pref = unsafe { if APP.is_null() { None } else { app().config.lang } };
+    let lang = pref.unwrap_or_else(|| {
+        let id = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
+        if id & 0x3FF == 0x0C { Lang::Fr } else { Lang::En }
+    });
+    if lang == Lang::Fr { fr } else { en }
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum PauseMode {
     Focus,
     Fullscreen,
@@ -60,6 +79,7 @@ enum PauseMode {
 
 struct Config {
     pause: PauseMode,
+    lang: Option<Lang>, // None = langue de Windows
     screens: Vec<(String, String)>, // (nom d'écran, chemin vidéo)
 }
 
@@ -134,7 +154,7 @@ fn library_dir() -> PathBuf {
 }
 
 fn load_config() -> Config {
-    let mut c = Config { pause: PauseMode::Focus, screens: Vec::new() };
+    let mut c = Config { pause: PauseMode::Focus, lang: None, screens: Vec::new() };
     let txt = std::fs::read_to_string(config_path()).unwrap_or_default();
     for line in txt.lines() {
         let parts: Vec<&str> = line.split('|').map(|s| s.trim()).collect();
@@ -144,6 +164,13 @@ fn load_config() -> Config {
                     "fullscreen" => PauseMode::Fullscreen,
                     "never" => PauseMode::Never,
                     _ => PauseMode::Focus,
+                }
+            }
+            ["langue", l] => {
+                c.lang = match *l {
+                    "fr" => Some(Lang::Fr),
+                    "en" => Some(Lang::En),
+                    _ => None,
                 }
             }
             ["ecran", dev, path] if !path.is_empty() => c.screens.push((dev.to_uppercase(), path.to_string())),
@@ -159,8 +186,9 @@ fn save_config(c: &Config) {
         PauseMode::Fullscreen => "fullscreen",
         PauseMode::Never => "never",
     };
-    let mut s = String::from("# Réglages de Backloop. Le plus simple est de les changer depuis le menu de l'icône.\n");
+    let mut s = String::from("# Backloop settings. Easiest to change from the tray icon menu.\n");
     s += &format!("pause | {mode}\n");
+    s += &format!("langue | {}\n", match c.lang { None => "auto", Some(Lang::Fr) => "fr", Some(Lang::En) => "en" });
     for (dev, path) in &c.screens {
         s += &format!("ecran | {dev} | {path}\n");
     }
@@ -327,8 +355,8 @@ fn rebuild_walls() {
 
 /// Affiche quelques images pour que le fond ne reste pas noir, même s'il est en pause.
 fn warm_up() {
-    let t = std::time::Instant::now();
-    while t.elapsed().as_millis() < 700 {
+    let t0 = std::time::Instant::now();
+    while t0.elapsed().as_millis() < 700 {
         render();
         std::thread::sleep(std::time::Duration::from_millis(15));
     }
@@ -514,7 +542,7 @@ unsafe fn tray(add: bool, balloon: Option<&str>) {
         hIcon: a.icon,
         ..Default::default()
     };
-    for (i, c) in "Backloop : fond d'écran animé".encode_utf16().take(127).enumerate() {
+    for (i, c) in t("Backloop : fond d'écran animé", "Backloop: animated wallpaper").encode_utf16().take(127).enumerate() {
         nid.szTip[i] = c;
     }
     if let Some(text) = balloon {
@@ -540,9 +568,9 @@ fn file_label(p: &Path) -> String {
 }
 
 unsafe fn append(menu: HMENU, id: usize, text: &str, checked: bool) {
-    let t = wide(text);
+    let lw = wide(text);
     let flags = if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
-    let _ = AppendMenuW(menu, flags, id, PCWSTR(t.as_ptr()));
+    let _ = AppendMenuW(menu, flags, id, PCWSTR(lw.as_ptr()));
 }
 
 unsafe fn video_submenu(base: usize, current: Option<&str>, videos: &[PathBuf]) -> HMENU {
@@ -560,8 +588,8 @@ unsafe fn video_submenu(base: usize, current: Option<&str>, videos: &[PathBuf]) 
     if !videos.is_empty() || current.is_some() {
         let _ = AppendMenuW(sub, MF_SEPARATOR, 0, None);
     }
-    append(sub, base + 1, "Autre vidéo du PC…", false);
-    append(sub, base, "Fond Windows d'origine", current.is_none());
+    append(sub, base + 1, t("Autre vidéo du PC…", "Other video on this PC…"), false);
+    append(sub, base, t("Fond Windows d'origine", "Original Windows wallpaper"), current.is_none());
     sub
 }
 
@@ -577,37 +605,49 @@ unsafe fn show_menu() {
     for (i, s) in scr.iter().enumerate() {
         let cur = video_for(&s.device);
         let sub = video_submenu(ID_SCREEN_BASE * (i + 1), cur.as_deref(), &videos);
-        let name = if s.primary { "Écran principal".to_string() } else { format!("Écran {}", i + 1) };
-        let what = cur.as_deref().map(|c| file_label(Path::new(c))).unwrap_or_else(|| "fond Windows".into());
-        let label = format!("{name} : {what}");
-        let t = wide(&label);
-        let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(t.as_ptr()));
+        let name = if s.primary { t("Écran principal", "Main screen").to_string() } else { format!("{} {}", t("Écran", "Screen"), i + 1) };
+        let what = cur.as_deref().map(|c| file_label(Path::new(c))).unwrap_or_else(|| t("fond Windows", "Windows wallpaper").into());
+        let label = format!("{name}{} {what}", t(" :", ":"));
+        let lw = wide(&label);
+        let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(lw.as_ptr()));
     }
     if scr.len() > 1 {
         let sub = video_submenu(ID_SCREEN_BASE * (ALL_SCREENS + 1), None, &videos);
-        let t = wide("Même vidéo sur tous les écrans");
-        let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(t.as_ptr()));
+        let lw = wide(t("Même vidéo sur tous les écrans", "Same video on all screens"));
+        let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(lw.as_ptr()));
     }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
 
     let pause = CreatePopupMenu().unwrap();
-    append(pause, ID_PAUSE_FOCUS, "Dès qu'une fenêtre est active", false);
-    append(pause, ID_PAUSE_FULLSCREEN, "Seulement en plein écran (jeux, films)", false);
-    append(pause, ID_PAUSE_NEVER, "Jamais", false);
+    append(pause, ID_PAUSE_FOCUS, t("Dès qu'une fenêtre est active", "When any window is active"), false);
+    append(pause, ID_PAUSE_FULLSCREEN, t("Seulement en plein écran (jeux, films)", "Only in full screen (games, movies)"), false);
+    append(pause, ID_PAUSE_NEVER, t("Jamais", "Never"), false);
     let sel = match a.config.pause {
         PauseMode::Focus => ID_PAUSE_FOCUS,
         PauseMode::Fullscreen => ID_PAUSE_FULLSCREEN,
         PauseMode::Never => ID_PAUSE_NEVER,
     };
     let _ = CheckMenuRadioItem(pause, ID_PAUSE_FOCUS as u32, ID_PAUSE_NEVER as u32, sel as u32, MF_BYCOMMAND.0);
-    let t = wide("Pause automatique");
-    let _ = AppendMenuW(menu, MF_POPUP, pause.0 as usize, PCWSTR(t.as_ptr()));
-    append(menu, ID_MANUAL_PAUSE, if a.manual_pause { "Reprendre la lecture" } else { "Mettre en pause" }, false);
+    let lw = wide(t("Pause automatique", "Auto pause"));
+    let _ = AppendMenuW(menu, MF_POPUP, pause.0 as usize, PCWSTR(lw.as_ptr()));
+    append(menu, ID_MANUAL_PAUSE, if a.manual_pause { t("Reprendre la lecture", "Resume") } else { t("Mettre en pause", "Pause") }, false);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-    append(menu, ID_OPEN_FOLDER, "Ajouter des vidéos (ouvre le dossier)", false);
-    append(menu, ID_STARTUP, "Lancer avec Windows", startup_enabled());
+    append(menu, ID_OPEN_FOLDER, t("Ajouter des vidéos (ouvre le dossier)", "Add videos (opens the folder)"), false);
+    append(menu, ID_STARTUP, t("Lancer avec Windows", "Start with Windows"), startup_enabled());
+    let langm = CreatePopupMenu().unwrap();
+    append(langm, ID_LANG_AUTO, t("Automatique (langue de Windows)", "Automatic (Windows language)"), false);
+    append(langm, ID_LANG_FR, "Français", false);
+    append(langm, ID_LANG_EN, "English", false);
+    let lsel = match a.config.lang {
+        None => ID_LANG_AUTO,
+        Some(Lang::Fr) => ID_LANG_FR,
+        Some(Lang::En) => ID_LANG_EN,
+    };
+    let _ = CheckMenuRadioItem(langm, ID_LANG_AUTO as u32, ID_LANG_EN as u32, lsel as u32, MF_BYCOMMAND.0);
+    let t2 = wide("Langue / Language");
+    let _ = AppendMenuW(menu, MF_POPUP, langm.0 as usize, PCWSTR(t2.as_ptr()));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-    append(menu, ID_QUIT, "Quitter", false);
+    append(menu, ID_QUIT, t("Quitter", "Quit"), false);
 
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
@@ -640,6 +680,15 @@ fn on_command(cmd: usize, videos: &[PathBuf], scr: &[Screen]) {
             ShellExecuteW(None, w!("open"), PCWSTR(p.as_ptr()), None, None, SW_SHOWNORMAL);
         },
         ID_STARTUP => set_startup(!startup_enabled()),
+        ID_LANG_AUTO | ID_LANG_FR | ID_LANG_EN => {
+            a.config.lang = match cmd {
+                ID_LANG_FR => Some(Lang::Fr),
+                ID_LANG_EN => Some(Lang::En),
+                _ => None,
+            };
+            save_config(&a.config);
+            unsafe { tray(false, None) };
+        }
         ID_QUIT => unsafe {
             for w in a.walls.drain(..) {
                 destroy_wall(w);
@@ -675,8 +724,8 @@ fn browse(slot: usize) {
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let mut buf = vec![0u16; 1024];
-        let filter = wide("Vidéos\0*.mp4;*.mkv;*.webm;*.mov;*.wmv;*.avi;*.m4v\0Tous les fichiers\0*.*\0");
-        let title = wide("Choisir une vidéo de fond");
+        let filter = wide(t("Vidéos\0*.mp4;*.mkv;*.webm;*.mov;*.wmv;*.avi;*.m4v\0Tous les fichiers\0*.*\0", "Videos\0*.mp4;*.mkv;*.webm;*.mov;*.wmv;*.avi;*.m4v\0All files\0*.*\0"));
+        let title = wide(t("Choisir une vidéo de fond", "Choose a wallpaper video"));
         let mut ofn = OPENFILENAMEW {
             lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
             lpstrFilter: PCWSTR(filter.as_ptr()),
@@ -847,7 +896,7 @@ fn main() {
         let _ = library_dir();
         tray(true, None);
         if app().config.screens.is_empty() {
-            tray(false, Some("Clique sur cette icône pour choisir le fond de chaque écran."));
+            tray(false, Some(t("Clique sur cette icône pour choisir le fond de chaque écran.", "Click this icon to choose the wallpaper of each screen.")));
         }
         rebuild_walls();
         let _hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);

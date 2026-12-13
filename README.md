@@ -1,50 +1,52 @@
 # Backloop
 
-Fond d'écran vidéo animé pour Windows 11, écrit en Rust. Pensé comme une alternative très légère à Lively Wallpaper.
+[Français](README.fr.md)
 
-- Une vidéo en boucle par écran, décodée par la carte graphique (Media Foundation + Direct3D 11).
-- Affichée derrière les icônes du bureau.
-- Pause automatique quand une application a le focus, ou seulement en plein écran (jeux, vidéos), ou jamais.
-- Environ 160 Mo de RAM pour deux écrans 1080p, 0 % de CPU en pause (Lively + mpv : environ 1,3 Go).
-- Un seul fichier exe de 360 Ko, sans dépendance.
+A lightweight animated video wallpaper for Windows 11, written in Rust.
 
-## Installer
+- One looping video per screen, decoded by the graphics card (Media Foundation and Direct3D 11).
+- Drawn behind the desktop icons.
+- Pauses on its own when a window is active, only in full screen (games, movies), or never.
+- About 160 MB of RAM for two 1080p screens, 0% CPU while paused.
+- A single 360 KB exe with no dependencies.
+- English and French, following the Windows language (can be changed in the menu).
 
-1. Télécharge `Backloop.zip` dans la dernière [release](../../releases/latest).
-2. Décompresse-le et double-clique sur `Installer.bat`.
+## Install
 
-Backloop est copié dans `%LOCALAPPDATA%\Programs\Backloop`, ajouté au menu Démarrer et lancé avec Windows.
-Aucun droit administrateur n'est nécessaire.
+1. Download `Backloop.zip` from the [latest release](../../releases/latest).
+2. Unzip it and double-click `Installer.bat`.
 
-Pour le retirer : `Desinstaller.bat` (tes vidéos et tes réglages sont conservés).
+Backloop is copied to `%LOCALAPPDATA%\Programs\Backloop`, added to the Start menu and started with Windows.
+No administrator rights needed.
 
-## Utiliser
+To remove it, run `Desinstaller.bat`. Your videos and settings are kept.
 
-Clique sur l'icône Backloop dans la zone de notification (en bas à droite) :
+## Use
 
-- **Écran principal, Écran 2…** : la vidéo de chaque écran. « Fond Windows d'origine » remet ton fond habituel.
-- **Même vidéo sur tous les écrans** : une seule vidéo partout.
-- **Autre vidéo du PC…** : n'importe quelle vidéo, copiée au passage dans ta bibliothèque.
-- **Pause automatique** : dès qu'une fenêtre est active, seulement en plein écran, ou jamais.
-- **Mettre en pause / Reprendre la lecture**, **Ajouter des vidéos**, **Lancer avec Windows**, **Quitter**.
+Click the Backloop icon in the notification area (bottom right of the taskbar). If you can't see it, open the **^** arrow next to the clock.
 
-Relancer `Backloop.exe` (menu Démarrer) quand il tourne déjà ouvre ce menu.
+- **Main screen, Screen 2…**: the video for each screen. "Original Windows wallpaper" brings back your usual background.
+- **Same video on all screens**: one video everywhere.
+- **Other video on this PC…**: any video, copied into your library.
+- **Auto pause**: when any window is active, only in full screen, or never.
+- **Pause / Resume**, **Add videos**, **Start with Windows**, **Language**, **Quit**.
 
-Formats : mp4, mkv, webm, mov, wmv, avi, m4v (ceux que Windows sait lire). Une vidéo en 1080p consomme moins qu'une 4K.
+Launching `Backloop.exe` from the Start menu while it is running opens this menu.
 
-## Fichiers
+Formats: mp4, mkv, webm, mov, wmv, avi, m4v (whatever Windows can play). A 1080p video uses less memory than a 4K one.
 
-| Quoi | Où |
+## Files
+
+| What | Where |
 |---|---|
-| Programme | `%LOCALAPPDATA%\Programs\Backloop\Backloop.exe` |
-| Bibliothèque de vidéos | `Vidéos\Backloop` |
-| Réglages | `%APPDATA%\Backloop\config.txt` |
+| Program | `%LOCALAPPDATA%\Programs\Backloop\Backloop.exe` |
+| Video library | `Videos\Backloop` |
+| Settings | `%APPDATA%\Backloop\config.txt` |
 
-## Compiler
+## Build
 
 ```
-rustup default stable-x86_64-pc-windows-gnu   # ou msvc
 cargo build --release
 ```
 
-L'exe est dans `target\release\Backloop.exe`. Pour une release, copier l'exe dans `installeur\` et zipper le dossier.
+The exe is in `target\release\Backloop.exe`. For a release, copy it into `installeur\` and zip that folder.
