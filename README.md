@@ -14,12 +14,12 @@ A lightweight animated video wallpaper for Windows 11, written in Rust.
 ## Install
 
 1. Download `Backloop.zip` from the [latest release](../../releases/latest).
-2. Unzip it and double-click `Installer.bat`.
+2. Unzip it and double-click `Install.bat`.
 
 Backloop is copied to `%LOCALAPPDATA%\Programs\Backloop`, added to the Start menu and started with Windows.
 No administrator rights needed.
 
-To remove it, run `Desinstaller.bat`. Your videos and settings are kept.
+To remove it, run `Uninstall.bat`. Your videos and settings are kept.
 
 ## Use
 
@@ -49,4 +49,4 @@ Formats: mp4, mkv, webm, mov, wmv, avi, m4v (whatever Windows can play). A 1080p
 cargo build --release
 ```
 
-The exe is in `target\release\Backloop.exe`. For a release, copy it into `installeur\` and zip that folder.
+The exe is in `target\release\Backloop.exe`. For a release, copy it into `installer\` and zip that folder.

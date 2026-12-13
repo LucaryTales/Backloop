@@ -1,24 +1,25 @@
 #![windows_subsystem = "windows"]
-//! Backloop : fond d'écran vidéo animé, ultra léger, pour Windows 11.
+//! Backloop: lightweight animated video wallpaper for Windows 11.
 //!
-//! - Une vidéo en boucle par écran, décodée par le GPU (Media Foundation + Direct3D 11).
-//! - Affichée derrière les icônes du bureau.
-//! - Menu dans la zone de notification : choix de la vidéo par écran, règle de pause, démarrage auto.
-//! - Réglages dans %APPDATA%\Backloop\config.txt, vidéos dans Vidéos\Backloop.
+//! One looping video per screen, decoded by the GPU (Media Foundation + Direct3D 11) and drawn
+//! behind the desktop icons. Screens showing the same video share a single decoder.
+//! Settings live in %APPDATA%\Backloop\config.txt, videos in Videos\Backloop.
 
 use std::path::{Path, PathBuf};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{RegisterPowerSettingNotification, POWERBROADCAST_SETTING};
 use windows::Win32::System::Registry::*;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::HiDpi::*;
@@ -29,10 +30,16 @@ const APP_NAME: &str = "Backloop";
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_SHOW_MENU: u32 = WM_APP + 2;
 const WM_FILE_CHOSEN: u32 = WM_APP + 3;
+const TIMER_CHECK: usize = 1;
 const ALL_SCREENS: usize = 99;
 const VIDEO_EXT: [&str; 7] = ["mp4", "mkv", "webm", "mov", "wmv", "avi", "m4v"];
 
-// Identifiants du menu.
+/// Screen on or off.
+const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
+/// Battery saver on or off.
+const GUID_POWER_SAVING_STATUS: GUID = GUID::from_u128(0xe00958c0_c213_4ace_ac77_fecced2eeea5);
+
+// Menu ids.
 const ID_PAUSE_FOCUS: usize = 100;
 const ID_PAUSE_FULLSCREEN: usize = 101;
 const ID_PAUSE_NEVER: usize = 102;
@@ -43,7 +50,8 @@ const ID_QUIT: usize = 140;
 const ID_LANG_AUTO: usize = 150;
 const ID_LANG_FR: usize = 151;
 const ID_LANG_EN: usize = 152;
-const ID_SCREEN_BASE: usize = 1000; // 1000 * (écran + 1) + 0 = aucun, + 1 = parcourir, + 10.. = vidéos
+/// Per-screen submenus: 1000 * (screen + 1) + item. Item 0 = none, 1 = browse, 9 = current file, 10.. = library.
+const ID_SCREEN_BASE: usize = 1000;
 
 #[implement(IMFMediaEngineNotify)]
 struct Notify;
@@ -54,21 +62,39 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
     }
 }
 
+// ---------------------------------------------------------------- language
+
 #[derive(Clone, Copy, PartialEq)]
 enum Lang {
     Fr,
     En,
 }
 
-/// Texte dans la langue choisie (menu), sinon celle de Windows : français si Windows est en français, anglais sinon.
+/// Text in the language picked in the menu, else the Windows language (French if Windows is French, English otherwise).
 fn t(fr: &'static str, en: &'static str) -> &'static str {
-    let pref = unsafe { if APP.is_null() { None } else { app().config.lang } };
+    let pref = unsafe {
+        if APP.is_null() {
+            None
+        } else {
+            app().config.lang
+        }
+    };
     let lang = pref.unwrap_or_else(|| {
         let id = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
-        if id & 0x3FF == 0x0C { Lang::Fr } else { Lang::En }
+        if id & 0x3FF == 0x0C {
+            Lang::Fr
+        } else {
+            Lang::En
+        }
     });
-    if lang == Lang::Fr { fr } else { en }
+    if lang == Lang::Fr {
+        fr
+    } else {
+        en
+    }
 }
+
+// ---------------------------------------------------------------- state
 
 #[derive(Clone, Copy, PartialEq)]
 enum PauseMode {
@@ -79,23 +105,32 @@ enum PauseMode {
 
 struct Config {
     pause: PauseMode,
-    lang: Option<Lang>, // None = langue de Windows
-    screens: Vec<(String, String)>, // (nom d'écran, chemin vidéo)
+    lang: Option<Lang>,             // None = Windows language
+    screens: Vec<(String, String)>, // (screen device name, video path)
 }
 
 struct Screen {
     device: String,
     rect: RECT,
+    work: RECT,
     primary: bool,
 }
 
-struct Wall {
-    device: String,
+/// One wallpaper window on one screen.
+struct Target {
     hwnd: HWND,
     rect: RECT,
+    work: RECT,
     swap: IDXGISwapChain1,
+}
+
+/// One decoded video, drawn on every screen that uses it.
+struct Player {
+    path: String,
     engine: IMFMediaEngine,
+    targets: Vec<Target>,
     last_pts: i64,
+    playing: bool,
 }
 
 struct Gpu {
@@ -109,15 +144,20 @@ struct App {
     hinst: HINSTANCE,
     msg_hwnd: HWND,
     gpu: Gpu,
-    walls: Vec<Wall>,
+    players: Vec<Player>,
     config: Config,
-    playing: bool,
     manual_pause: bool,
+    display_off: bool,
+    battery_saver: bool,
+    frame_timer: Option<HANDLE>,
+    frame_timer_on: bool,
     icon: HICON,
     wm_taskbar_created: u32,
 }
 
 static mut APP: *mut App = std::ptr::null_mut();
+static mut MUTEX: HANDLE = HANDLE(std::ptr::null_mut());
+
 fn app() -> &'static mut App {
     unsafe { &mut *APP }
 }
@@ -126,7 +166,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-// ---------------------------------------------------------------- dossiers et réglages
+// ---------------------------------------------------------------- folders and settings
 
 fn known_folder(id: &GUID) -> PathBuf {
     unsafe {
@@ -166,14 +206,15 @@ fn load_config() -> Config {
                     _ => PauseMode::Focus,
                 }
             }
-            ["langue", l] => {
+            // "langue" and "ecran" are the keys of versions up to 1.2.
+            ["language" | "langue", l] => {
                 c.lang = match *l {
                     "fr" => Some(Lang::Fr),
                     "en" => Some(Lang::En),
                     _ => None,
                 }
             }
-            ["ecran", dev, path] if !path.is_empty() => c.screens.push((dev.to_uppercase(), path.to_string())),
+            ["screen" | "ecran", dev, path] if !path.is_empty() => c.screens.push((dev.to_uppercase(), path.to_string())),
             _ => {}
         }
     }
@@ -186,11 +227,15 @@ fn save_config(c: &Config) {
         PauseMode::Fullscreen => "fullscreen",
         PauseMode::Never => "never",
     };
+    let lang = match c.lang {
+        None => "auto",
+        Some(Lang::Fr) => "fr",
+        Some(Lang::En) => "en",
+    };
     let mut s = String::from("# Backloop settings. Easiest to change from the tray icon menu.\n");
-    s += &format!("pause | {mode}\n");
-    s += &format!("langue | {}\n", match c.lang { None => "auto", Some(Lang::Fr) => "fr", Some(Lang::En) => "en" });
+    s += &format!("pause | {mode}\nlanguage | {lang}\n");
     for (dev, path) in &c.screens {
-        s += &format!("ecran | {dev} | {path}\n");
+        s += &format!("screen | {dev} | {path}\n");
     }
     let _ = std::fs::write(config_path(), s);
 }
@@ -211,7 +256,7 @@ fn library_videos() -> Vec<PathBuf> {
     v
 }
 
-// ---------------------------------------------------------------- démarrage avec Windows
+// ---------------------------------------------------------------- start with Windows
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
@@ -226,7 +271,7 @@ fn set_startup(on: bool) {
     unsafe {
         if on {
             let exe = std::env::current_exe().unwrap_or_default();
-            let val = wide(&format!("\"{}\" --attendre", exe.display()));
+            let val = wide(&format!("\"{}\" --startup", exe.display()));
             let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Backloop"), REG_SZ.0, Some(val.as_ptr() as _), (val.len() * 2) as u32);
         } else {
             let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Backloop"));
@@ -234,7 +279,7 @@ fn set_startup(on: bool) {
     }
 }
 
-// ---------------------------------------------------------------- écrans et bureau
+// ---------------------------------------------------------------- screens and desktop
 
 fn screens() -> Vec<Screen> {
     unsafe extern "system" fn cb(hm: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
@@ -246,6 +291,7 @@ fn screens() -> Vec<Screen> {
             v.push(Screen {
                 device: String::from_utf16_lossy(&mi.szDevice[..n]).to_uppercase(),
                 rect: mi.monitorInfo.rcMonitor,
+                work: mi.monitorInfo.rcWork,
                 primary: mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
             });
         }
@@ -259,7 +305,7 @@ fn screens() -> Vec<Screen> {
     v
 }
 
-/// Windows 11 : le fond se place sous Progman, entre les icônes (SHELLDLL_DefView) et WorkerW.
+/// Windows 11 puts the wallpaper layer under Progman, between the icons (SHELLDLL_DefView) and WorkerW.
 unsafe fn attach(hwnd: HWND, r: &RECT) {
     let prog = FindWindowW(w!("Progman"), None).unwrap_or_default();
     if prog.0.is_null() {
@@ -275,10 +321,11 @@ unsafe fn attach(hwnd: HWND, r: &RECT) {
     let _ = SetWindowPos(hwnd, after, r.left - pr.left, r.top - pr.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
-// ---------------------------------------------------------------- vidéos
+// ---------------------------------------------------------------- video
 
-unsafe fn create_wall(dev: &str, r: RECT, path: &str) -> Result<Wall> {
+unsafe fn create_target(s: &Screen) -> Result<Target> {
     let a = app();
+    let r = s.rect;
     let (w, h) = (r.right - r.left, r.bottom - r.top);
     let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("BackloopWall"), w!("Backloop"), WS_POPUP, r.left, r.top, w, h, None, None, a.hinst, None)?;
     let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
@@ -297,11 +344,11 @@ unsafe fn create_wall(dev: &str, r: RECT, path: &str) -> Result<Wall> {
         ..Default::default()
     };
     let swap = match a.gpu.factory.CreateSwapChainForHwnd(&a.gpu.device, hwnd, &desc, None, None) {
-        Ok(s) => s,
+        Ok(sc) => sc,
         Err(_) => {
-            let d2 = DXGI_SWAP_CHAIN_DESC1 { BufferCount: 1, SwapEffect: DXGI_SWAP_EFFECT_DISCARD, ..desc };
-            match a.gpu.factory.CreateSwapChainForHwnd(&a.gpu.device, hwnd, &d2, None, None) {
-                Ok(s) => s,
+            let legacy = DXGI_SWAP_CHAIN_DESC1 { BufferCount: 1, SwapEffect: DXGI_SWAP_EFFECT_DISCARD, ..desc };
+            match a.gpu.factory.CreateSwapChainForHwnd(&a.gpu.device, hwnd, &legacy, None, None) {
+                Ok(sc) => sc,
                 Err(e) => {
                     let _ = DestroyWindow(hwnd);
                     return Err(e);
@@ -309,7 +356,11 @@ unsafe fn create_wall(dev: &str, r: RECT, path: &str) -> Result<Wall> {
             }
         }
     };
+    Ok(Target { hwnd, rect: r, work: s.work, swap })
+}
 
+unsafe fn create_player(path: &str) -> Result<Player> {
+    let a = app();
     let mut attr: Option<IMFAttributes> = None;
     MFCreateAttributes(&mut attr, 3)?;
     let attr = attr.unwrap();
@@ -322,38 +373,47 @@ unsafe fn create_wall(dev: &str, r: RECT, path: &str) -> Result<Wall> {
     engine.SetLoop(true)?;
     engine.SetAutoPlay(false)?;
     engine.SetSource(&BSTR::from(path))?;
-    let _ = engine.Play(); // première image affichée, la règle de pause s'applique ensuite
-    Ok(Wall { device: dev.to_string(), hwnd, rect: r, swap, engine, last_pts: -1 })
+    let _ = engine.Play(); // shows the first frames; the pause rules apply right after
+    Ok(Player { path: path.to_string(), engine, targets: Vec::new(), last_pts: -1, playing: true })
 }
 
-fn destroy_wall(w: Wall) {
+fn destroy_player(p: Player) {
     unsafe {
-        let _ = w.engine.Shutdown();
-        let _ = DestroyWindow(w.hwnd);
+        let _ = p.engine.Shutdown();
+        for t in p.targets {
+            let _ = DestroyWindow(t.hwnd);
+        }
     }
 }
 
-/// (Re)construit les fonds à partir de la configuration et des écrans branchés.
-fn rebuild_walls() {
+/// Rebuilds every wallpaper from the settings and the connected screens.
+fn rebuild() {
     let a = app();
-    for w in a.walls.drain(..) {
-        destroy_wall(w);
+    for p in a.players.drain(..) {
+        destroy_player(p);
     }
     for s in screens() {
-        if let Some(path) = video_for(&s.device) {
-            if Path::new(&path).exists() {
-                if let Ok(w) = unsafe { create_wall(&s.device, s.rect, &path) } {
-                    a.walls.push(w);
-                }
+        let Some(path) = video_for(&s.device) else { continue };
+        if !Path::new(&path).exists() {
+            continue;
+        }
+        let Ok(target) = (unsafe { create_target(&s) }) else { continue };
+        if let Some(p) = a.players.iter_mut().find(|p| p.path == path) {
+            p.targets.push(target);
+        } else if let Ok(mut p) = unsafe { create_player(&path) } {
+            p.targets.push(target);
+            a.players.push(p);
+        } else {
+            unsafe {
+                let _ = DestroyWindow(target.hwnd);
             }
         }
     }
-    a.playing = true;
     warm_up();
     update_playback();
 }
 
-/// Affiche quelques images pour que le fond ne reste pas noir, même s'il est en pause.
+/// Draws a few frames so a wallpaper never stays black, even when it starts paused.
 fn warm_up() {
     let t0 = std::time::Instant::now();
     while t0.elapsed().as_millis() < 700 {
@@ -375,32 +435,74 @@ fn set_video(screen_dev: Option<&str>, path: Option<String>) {
         }
     }
     save_config(&a.config);
-    rebuild_walls();
+    rebuild();
+}
+
+/// Part of the video to show so it fills the screen without stretching (centred crop).
+fn cover_crop(vw: u32, vh: u32, tw: i32, th: i32) -> MFVideoNormalizedRect {
+    let full = MFVideoNormalizedRect { left: 0.0, top: 0.0, right: 1.0, bottom: 1.0 };
+    if vw == 0 || vh == 0 || tw <= 0 || th <= 0 {
+        return full;
+    }
+    let video = vw as f32 / vh as f32;
+    let screen = tw as f32 / th as f32;
+    if (video - screen).abs() < 0.01 {
+        full
+    } else if video > screen {
+        let keep = screen / video;
+        MFVideoNormalizedRect { left: (1.0 - keep) / 2.0, top: 0.0, right: (1.0 + keep) / 2.0, bottom: 1.0 }
+    } else {
+        let keep = video / screen;
+        MFVideoNormalizedRect { left: 0.0, top: (1.0 - keep) / 2.0, right: 1.0, bottom: (1.0 + keep) / 2.0 }
+    }
 }
 
 fn render() {
-    let a = app();
-    if !a.playing {
-        return;
-    }
-    for wall in a.walls.iter_mut() {
+    let mut lost = false;
+    for p in app().players.iter_mut().filter(|p| p.playing) {
         unsafe {
-            let Ok(pts) = wall.engine.OnVideoStreamTick() else { continue };
-            if pts == wall.last_pts {
+            let Ok(pts) = p.engine.OnVideoStreamTick() else { continue };
+            if pts == p.last_pts {
                 continue;
             }
-            wall.last_pts = pts;
-            let Ok(tex) = wall.swap.GetBuffer::<ID3D11Texture2D>(0) else { continue };
-            let dst = RECT { left: 0, top: 0, right: wall.rect.right - wall.rect.left, bottom: wall.rect.bottom - wall.rect.top };
-            let border = MFARGB { rgbBlue: 0, rgbGreen: 0, rgbRed: 0, rgbAlpha: 255 };
-            if wall.engine.TransferVideoFrame(&tex, None, &dst, Some(&border)).is_ok() {
-                let _ = wall.swap.Present(0, DXGI_PRESENT(0));
+            p.last_pts = pts;
+            let (mut vw, mut vh) = (0u32, 0u32);
+            let _ = p.engine.GetNativeVideoSize(Some(&mut vw), Some(&mut vh));
+            for t in &p.targets {
+                let Ok(tex) = t.swap.GetBuffer::<ID3D11Texture2D>(0) else { continue };
+                let (tw, th) = (t.rect.right - t.rect.left, t.rect.bottom - t.rect.top);
+                let src = cover_crop(vw, vh, tw, th);
+                let dst = RECT { left: 0, top: 0, right: tw, bottom: th };
+                let black = MFARGB { rgbBlue: 0, rgbGreen: 0, rgbRed: 0, rgbAlpha: 255 };
+                if p.engine.TransferVideoFrame(&tex, Some(&src), &dst, Some(&black)).is_err() {
+                    continue;
+                }
+                let hr = t.swap.Present(0, DXGI_PRESENT(0));
+                if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET {
+                    lost = true;
+                }
             }
         }
     }
+    if lost {
+        relaunch(); // GPU reset (driver update, crash): start again on a fresh device
+    }
 }
 
-// ---------------------------------------------------------------- pause automatique
+/// Starts a new instance and quits this one.
+fn relaunch() -> ! {
+    unsafe {
+        remove_tray();
+        let _ = ReleaseMutex(MUTEX);
+        let _ = CloseHandle(MUTEX);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).spawn();
+    }
+    std::process::exit(0);
+}
+
+// ---------------------------------------------------------------- automatic pause
 
 fn class_of(h: HWND) -> String {
     let mut buf = [0u16; 128];
@@ -426,51 +528,96 @@ fn is_shell_window(h: HWND) -> bool {
         )
 }
 
-/// Une fenêtre au premier plan couvre-t-elle entièrement un écran ?
-fn foreground_fullscreen() -> bool {
-    unsafe {
-        if matches!(SHQueryUserNotificationState(), Ok(s) if s == QUNS_RUNNING_D3D_FULL_SCREEN || s == QUNS_BUSY) {
-            return true;
+/// A game or video player is running in full screen.
+fn fullscreen_app() -> bool {
+    unsafe { matches!(SHQueryUserNotificationState(), Ok(s) if s == QUNS_RUNNING_D3D_FULL_SCREEN || s == QUNS_BUSY) }
+}
+
+/// Rectangles of the visible, opaque application windows (maximized or not).
+fn app_windows() -> Vec<RECT> {
+    unsafe extern "system" fn cb(h: HWND, data: LPARAM) -> BOOL {
+        let v = &mut *(data.0 as *mut Vec<RECT>);
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+            return TRUE;
         }
-        let fg = GetForegroundWindow();
-        if is_shell_window(fg) {
-            return false;
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+        if ex & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0) != 0 {
+            return TRUE;
+        }
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4);
+        if cloaked != 0 || is_shell_window(h) {
+            return TRUE;
         }
         let mut r = RECT::default();
-        let _ = GetWindowRect(fg, &mut r);
-        screens().iter().any(|s| r.left <= s.rect.left && r.top <= s.rect.top && r.right >= s.rect.right && r.bottom >= s.rect.bottom)
+        if GetWindowRect(h, &mut r).is_ok() {
+            v.push(r);
+        }
+        TRUE
     }
+    let mut v: Vec<RECT> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut v as *mut _ as isize));
+    }
+    v
+}
+
+/// The screen's desktop is entirely hidden by one window (maximized or full screen).
+fn covered(work: &RECT, wins: &[RECT]) -> bool {
+    wins.iter().any(|r| r.left <= work.left && r.top <= work.top && r.right >= work.right && r.bottom >= work.bottom)
 }
 
 fn update_playback() {
     let a = app();
-    let auto_pause = match a.config.pause {
-        PauseMode::Focus => !is_shell_window(unsafe { GetForegroundWindow() }) || foreground_fullscreen(),
-        PauseMode::Fullscreen => foreground_fullscreen(),
-        PauseMode::Never => false,
-    };
-    let play = !a.manual_pause && !auto_pause;
-    if play == a.playing {
+    let global_pause = a.manual_pause
+        || a.display_off
+        || a.battery_saver
+        || match a.config.pause {
+            PauseMode::Focus => !is_shell_window(unsafe { GetForegroundWindow() }) || fullscreen_app(),
+            PauseMode::Fullscreen => fullscreen_app(),
+            PauseMode::Never => false,
+        };
+    let wins = if global_pause { Vec::new() } else { app_windows() };
+    for p in a.players.iter_mut() {
+        // A video nobody can see is paused, even when the others keep playing.
+        let play = !global_pause && p.targets.iter().any(|t| !covered(&t.work, &wins));
+        if play != p.playing {
+            p.playing = play;
+            unsafe {
+                let _ = if play { p.engine.Play() } else { p.engine.Pause() };
+            }
+        }
+    }
+    set_frame_timer(a.players.iter().any(|p| p.playing));
+}
+
+/// Precise 4 ms timer that wakes the render loop only while a video plays.
+fn set_frame_timer(on: bool) {
+    let a = app();
+    let Some(timer) = a.frame_timer else { return };
+    if on == a.frame_timer_on {
         return;
     }
-    a.playing = play;
-    for wall in &a.walls {
-        unsafe {
-            let _ = if play { wall.engine.Play() } else { wall.engine.Pause() };
+    a.frame_timer_on = on;
+    unsafe {
+        if on {
+            let due = -40_000i64; // 4 ms, in 100 ns units, relative
+            let _ = SetWaitableTimer(timer, &due, 4, None, None, false);
+        } else {
+            let _ = CancelWaitableTimer(timer);
         }
     }
 }
 
-unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
     if !APP.is_null() {
         update_playback();
     }
 }
 
-// ---------------------------------------------------------------- icône et menu
+// ---------------------------------------------------------------- icon
 
-/// Couleur (r, g, b, a) au point (u, v) de l'icône, coordonnées 0..1.
-/// Carré arrondi bleu nuit en dégradé, soleil orangé, deux montagnes claires.
+/// Colour (r, g, b, a) of the icon at (u, v), both 0..1: rounded square with a night gradient, sun and mountains.
 fn icon_sample(u: f32, v: f32) -> (f32, f32, f32, f32) {
     let rad = 0.24;
     let cx = u.clamp(rad, 1.0 - rad);
@@ -479,33 +626,26 @@ fn icon_sample(u: f32, v: f32) -> (f32, f32, f32, f32) {
         return (0.0, 0.0, 0.0, 0.0);
     }
     let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
-    // ciel : indigo en haut, violet rosé en bas
     let mut c = (lerp(0.20, 0.62, v), lerp(0.22, 0.32, v), lerp(0.55, 0.62, v));
-    // soleil
     if ((u - 0.66).powi(2) + (v - 0.36).powi(2)).sqrt() < 0.15 {
         c = (1.0, 0.72, 0.30);
     }
-    // montagne arrière, puis avant
-    let back = 0.48 + (u - 0.70).abs() * 0.9;
-    let front = 0.40 + (u - 0.34).abs() * 1.05;
-    if v > back {
+    if v > 0.48 + (u - 0.70).abs() * 0.9 {
         c = (0.78, 0.80, 0.93);
     }
-    if v > front {
+    if v > 0.40 + (u - 0.34).abs() * 1.05 {
         c = (0.97, 0.97, 1.0);
     }
     (c.0, c.1, c.2, 1.0)
 }
 
-/// Icône dessinée à la volée (suréchantillonnage 4×4 pour des bords lisses), pas de fichier externe.
-unsafe fn make_icon() -> HICON {
-    let s = GetSystemMetrics(SM_CXSMICON).max(16);
-    let n = s as usize;
-    let mut px = vec![0u32; n * n];
+/// Icon pixels, n×n, top-down, straight-alpha BGRA (0xAARRGGBB), 4×4 supersampled.
+fn icon_pixels(n: usize) -> Vec<u32> {
     const SS: usize = 4;
+    let mut px = vec![0u32; n * n];
     for y in 0..n {
         for x in 0..n {
-            let (mut r, mut g, mut b, mut a) = (0.0, 0.0, 0.0, 0.0);
+            let (mut r, mut g, mut b, mut a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
             for sy in 0..SS {
                 for sx in 0..SS {
                     let u = (x as f32 + (sx as f32 + 0.5) / SS as f32) / n as f32;
@@ -517,13 +657,21 @@ unsafe fn make_icon() -> HICON {
                     a += ca;
                 }
             }
-            let k = 1.0 / (SS * SS) as f32;
-            let q = |c: f32| ((c * k * 255.0).round() as u32).min(255);
-            px[y * n + x] = (q(a) << 24) | (q(r) << 16) | (q(g) << 8) | q(b);
+            if a > 0.0 {
+                let q = |c: f32| ((c / a * 255.0).round() as u32).min(255);
+                let alpha = ((a / (SS * SS) as f32 * 255.0).round() as u32).min(255);
+                px[y * n + x] = (alpha << 24) | (q(r) << 16) | (q(g) << 8) | q(b);
+            }
         }
     }
+    px
+}
+
+unsafe fn make_icon() -> HICON {
+    let s = GetSystemMetrics(SM_CXSMICON).max(16);
+    let px = icon_pixels(s as usize);
     let color = CreateBitmap(s, s, 1, 32, Some(px.as_ptr() as _));
-    let mask_bits = vec![0u8; n * n / 8 + n];
+    let mask_bits = vec![0u8; (s as usize * s as usize) / 8 + s as usize];
     let mask = CreateBitmap(s, s, 1, 1, Some(mask_bits.as_ptr() as _));
     let info = ICONINFO { fIcon: TRUE, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
     let icon = CreateIconIndirect(&info).unwrap_or_default();
@@ -531,6 +679,50 @@ unsafe fn make_icon() -> HICON {
     let _ = DeleteObject(HGDIOBJ(mask.0));
     icon
 }
+
+/// Writes a multi-size .ico file (used by the installer for the Start menu shortcut).
+fn write_ico(path: &Path) -> std::io::Result<()> {
+    let sizes = [16usize, 20, 24, 32, 40, 48, 64, 128, 256];
+    let mut images: Vec<Vec<u8>> = Vec::new();
+    for &n in &sizes {
+        let px = icon_pixels(n);
+        let mask_row = ((n + 31) / 32) * 4;
+        let mut img = Vec::with_capacity(40 + n * n * 4 + mask_row * n);
+        for v in [40u32, n as u32, (n * 2) as u32] {
+            img.extend_from_slice(&v.to_le_bytes());
+        }
+        img.extend_from_slice(&1u16.to_le_bytes()); // planes
+        img.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
+        img.extend_from_slice(&[0u8; 24]); // compression, size, resolution, colours
+        for y in (0..n).rev() {
+            for x in 0..n {
+                img.extend_from_slice(&px[y * n + x].to_le_bytes());
+            }
+        }
+        img.extend(std::iter::repeat(0u8).take(mask_row * n));
+        images.push(img);
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0, 0, 1, 0]);
+    out.extend_from_slice(&(sizes.len() as u16).to_le_bytes());
+    let mut offset = 6 + 16 * sizes.len();
+    for (i, &n) in sizes.iter().enumerate() {
+        let dim = if n >= 256 { 0 } else { n as u8 };
+        out.extend_from_slice(&[dim, dim, 0, 0]);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&(images[i].len() as u32).to_le_bytes());
+        out.extend_from_slice(&(offset as u32).to_le_bytes());
+        offset += images[i].len();
+    }
+    for img in images {
+        out.extend(img);
+    }
+    std::fs::write(path, out)
+}
+
+// ---------------------------------------------------------------- tray icon and menu
+
 unsafe fn tray(add: bool, balloon: Option<&str>) {
     let a = app();
     let mut nid = NOTIFYICONDATAW {
@@ -559,6 +751,9 @@ unsafe fn tray(add: bool, balloon: Option<&str>) {
 }
 
 unsafe fn remove_tray() {
+    if APP.is_null() {
+        return;
+    }
     let nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: app().msg_hwnd, uID: 1, ..Default::default() };
     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
 }
@@ -573,6 +768,11 @@ unsafe fn append(menu: HMENU, id: usize, text: &str, checked: bool) {
     let _ = AppendMenuW(menu, flags, id, PCWSTR(lw.as_ptr()));
 }
 
+unsafe fn append_popup(menu: HMENU, sub: HMENU, text: &str) {
+    let lw = wide(text);
+    let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(lw.as_ptr()));
+}
+
 unsafe fn video_submenu(base: usize, current: Option<&str>, videos: &[PathBuf]) -> HMENU {
     let sub = CreatePopupMenu().unwrap();
     for (i, v) in videos.iter().enumerate() {
@@ -580,7 +780,7 @@ unsafe fn video_submenu(base: usize, current: Option<&str>, videos: &[PathBuf]) 
         append(sub, base + 10 + i, &file_label(v), selected);
     }
     if let Some(c) = current {
-        // Vidéo choisie hors de la bibliothèque.
+        // Video picked from outside the library.
         if !videos.iter().any(|v| Path::new(c) == v.as_path()) {
             append(sub, base + 9, &file_label(Path::new(c)), true);
         }
@@ -607,14 +807,11 @@ unsafe fn show_menu() {
         let sub = video_submenu(ID_SCREEN_BASE * (i + 1), cur.as_deref(), &videos);
         let name = if s.primary { t("Écran principal", "Main screen").to_string() } else { format!("{} {}", t("Écran", "Screen"), i + 1) };
         let what = cur.as_deref().map(|c| file_label(Path::new(c))).unwrap_or_else(|| t("fond Windows", "Windows wallpaper").into());
-        let label = format!("{name}{} {what}", t(" :", ":"));
-        let lw = wide(&label);
-        let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(lw.as_ptr()));
+        append_popup(menu, sub, &format!("{name}{} {what}", t(" :", ":")));
     }
     if scr.len() > 1 {
         let sub = video_submenu(ID_SCREEN_BASE * (ALL_SCREENS + 1), None, &videos);
-        let lw = wide(t("Même vidéo sur tous les écrans", "Same video on all screens"));
-        let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(lw.as_ptr()));
+        append_popup(menu, sub, t("Même vidéo sur tous les écrans", "Same video on all screens"));
     }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
 
@@ -628,8 +825,7 @@ unsafe fn show_menu() {
         PauseMode::Never => ID_PAUSE_NEVER,
     };
     let _ = CheckMenuRadioItem(pause, ID_PAUSE_FOCUS as u32, ID_PAUSE_NEVER as u32, sel as u32, MF_BYCOMMAND.0);
-    let lw = wide(t("Pause automatique", "Auto pause"));
-    let _ = AppendMenuW(menu, MF_POPUP, pause.0 as usize, PCWSTR(lw.as_ptr()));
+    append_popup(menu, pause, t("Pause automatique", "Auto pause"));
     append(menu, ID_MANUAL_PAUSE, if a.manual_pause { t("Reprendre la lecture", "Resume") } else { t("Mettre en pause", "Pause") }, false);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     append(menu, ID_OPEN_FOLDER, t("Ajouter des vidéos (ouvre le dossier)", "Add videos (opens the folder)"), false);
@@ -644,8 +840,7 @@ unsafe fn show_menu() {
         Some(Lang::En) => ID_LANG_EN,
     };
     let _ = CheckMenuRadioItem(langm, ID_LANG_AUTO as u32, ID_LANG_EN as u32, lsel as u32, MF_BYCOMMAND.0);
-    let t2 = wide("Langue / Language");
-    let _ = AppendMenuW(menu, MF_POPUP, langm.0 as usize, PCWSTR(t2.as_ptr()));
+    append_popup(menu, langm, "Langue / Language");
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     append(menu, ID_QUIT, t("Quitter", "Quit"), false);
 
@@ -690,8 +885,8 @@ fn on_command(cmd: usize, videos: &[PathBuf], scr: &[Screen]) {
             unsafe { tray(false, None) };
         }
         ID_QUIT => unsafe {
-            for w in a.walls.drain(..) {
-                destroy_wall(w);
+            for p in a.players.drain(..) {
+                destroy_player(p);
             }
             remove_tray();
             PostQuitMessage(0);
@@ -718,13 +913,16 @@ fn on_command(cmd: usize, videos: &[PathBuf], scr: &[Screen]) {
     }
 }
 
-/// Boîte « Ouvrir » sur un thread STA séparé ; la vidéo est copiée dans la bibliothèque.
+/// "Open" dialog on its own STA thread; the chosen video is copied into the library.
 fn browse(slot: usize) {
     let hwnd = app().msg_hwnd.0 as isize;
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let mut buf = vec![0u16; 1024];
-        let filter = wide(t("Vidéos\0*.mp4;*.mkv;*.webm;*.mov;*.wmv;*.avi;*.m4v\0Tous les fichiers\0*.*\0", "Videos\0*.mp4;*.mkv;*.webm;*.mov;*.wmv;*.avi;*.m4v\0All files\0*.*\0"));
+        let filter = wide(t(
+            "Vidéos\0*.mp4;*.mkv;*.webm;*.mov;*.wmv;*.avi;*.m4v\0Tous les fichiers\0*.*\0",
+            "Videos\0*.mp4;*.mkv;*.webm;*.mov;*.wmv;*.avi;*.m4v\0All files\0*.*\0",
+        ));
         let title = wide(t("Choisir une vidéo de fond", "Choose a wallpaper video"));
         let mut ofn = OPENFILENAMEW {
             lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
@@ -751,7 +949,7 @@ fn browse(slot: usize) {
     });
 }
 
-// ---------------------------------------------------------------- fenêtres
+// ---------------------------------------------------------------- windows
 
 unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if APP.is_null() {
@@ -759,9 +957,12 @@ unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     }
     let a = app();
     if msg == a.wm_taskbar_created {
+        // Explorer restarted: put the tray icon back and re-attach to the new desktop.
         tray(true, None);
-        for w in &a.walls {
-            attach(w.hwnd, &w.rect);
+        for p in &a.players {
+            for t in &p.targets {
+                attach(t.hwnd, &t.rect);
+            }
         }
         return LRESULT(0);
     }
@@ -786,8 +987,23 @@ unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             LRESULT(0)
         }
+        WM_TIMER if wp.0 == TIMER_CHECK => {
+            update_playback(); // catches what no event reports, such as a window maximized from its title bar
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST if wp.0 == PBT_POWERSETTINGCHANGE as usize => {
+            let s = &*(lp.0 as *const POWERBROADCAST_SETTING);
+            let value = s.Data[0];
+            if s.PowerSetting == GUID_CONSOLE_DISPLAY_STATE {
+                a.display_off = value == 0;
+            } else if s.PowerSetting == GUID_POWER_SAVING_STATUS {
+                a.battery_saver = value != 0;
+            }
+            update_playback();
+            LRESULT(1)
+        }
         WM_DISPLAYCHANGE => {
-            rebuild_walls();
+            rebuild();
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -803,18 +1019,28 @@ unsafe extern "system" fn wall_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    // Used by the installer to give the Start menu shortcut its icon.
+    if let Some(i) = args.iter().position(|a| a == "--write-icon") {
+        if let Some(p) = args.get(i + 1) {
+            let _ = write_ico(Path::new(p));
+        }
+        return;
+    }
+    // "--attendre" is the startup flag of versions up to 1.2.
+    let at_startup = args.iter().any(|a| a == "--startup" || a == "--attendre");
+
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _mutex = CreateMutexW(None, true, w!("Backloop_SingleInstance"));
+        MUTEX = CreateMutexW(None, true, w!("Backloop_SingleInstance")).unwrap_or_default();
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            // Déjà lancé : on ouvre simplement son menu.
+            // Already running: just open its menu.
             if let Ok(h) = FindWindowW(w!("BackloopMsg"), None) {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
                 let _ = PostMessageW(h, WM_SHOW_MENU, WPARAM(0), LPARAM(0));
             }
             return;
         }
-        let at_boot = std::env::args().any(|a| a == "--attendre");
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_err() {
             return;
@@ -833,7 +1059,7 @@ fn main() {
         }
         let msg_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, w!("BackloopMsg"), w!("Backloop"), WS_POPUP, 0, 0, 0, 0, None, None, hinst, None).unwrap();
 
-        // Au démarrage de Windows, attendre que le bureau soit prêt (30 s max).
+        // Right after login the desktop may not exist yet (30 s max).
         for _ in 0..60 {
             if let Ok(p) = FindWindowW(w!("Progman"), None) {
                 if FindWindowExW(p, None, w!("SHELLDLL_DefView"), None).is_ok() {
@@ -842,11 +1068,11 @@ fn main() {
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
-        if at_boot {
+        if at_startup {
             std::thread::sleep(std::time::Duration::from_millis(2000));
         }
 
-        // GPU : un seul périphérique D3D11 partagé par toutes les vidéos.
+        // One Direct3D 11 device shared by every video.
         let mut device: Option<ID3D11Device> = None;
         if D3D11CreateDevice(
             None,
@@ -877,16 +1103,20 @@ fn main() {
         let dxgi_dev: IDXGIDevice = device.cast().unwrap();
         let factory: IDXGIFactory2 = dxgi_dev.GetAdapter().unwrap().GetParent().unwrap();
         let mf_factory: IMFMediaEngineClassFactory = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+        let frame_timer = CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).ok();
 
         let first_run = !config_path().exists();
         APP = Box::into_raw(Box::new(App {
             hinst,
             msg_hwnd,
             gpu: Gpu { device, factory, manager, mf_factory },
-            walls: Vec::new(),
+            players: Vec::new(),
             config: load_config(),
-            playing: false,
             manual_pause: false,
+            display_off: false,
+            battery_saver: false,
+            frame_timer,
+            frame_timer_on: false,
             icon: make_icon(),
             wm_taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
         }));
@@ -898,12 +1128,18 @@ fn main() {
         if app().config.screens.is_empty() {
             tray(false, Some(t("Clique sur cette icône pour choisir le fond de chaque écran.", "Click this icon to choose the wallpaper of each screen.")));
         }
-        rebuild_walls();
-        let _hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);
+        rebuild();
 
-        // Boucle : messages + images. En pause, on dort jusqu'au prochain message (0 % CPU).
+        // Pause triggers: focus change, minimize/restore, end of a move or resize, screen off, battery saver.
+        let hook = |from: u32, to: u32| SetWinEventHook(from, to, None, Some(on_win_event), 0, 0, WINEVENT_OUTOFCONTEXT);
+        let _hooks = [hook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND), hook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND), hook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND)];
+        for guid in [GUID_CONSOLE_DISPLAY_STATE, GUID_POWER_SAVING_STATUS] {
+            let _ = RegisterPowerSettingNotification(HANDLE(msg_hwnd.0), &guid, REGISTER_NOTIFICATION_FLAGS(0));
+        }
+        SetTimer(msg_hwnd, TIMER_CHECK, 1000, None);
+
+        // Messages and frames. With nothing playing, the thread sleeps until the next message.
         let mut msg = MSG::default();
-        let mut tick = 0u32;
         loop {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
@@ -914,12 +1150,12 @@ fn main() {
                 DispatchMessageW(&msg);
             }
             render();
-            tick = tick.wrapping_add(1);
-            if tick % 120 == 0 {
-                update_playback(); // filet de sécurité (plein écran sans changement de focus)
-            }
-            let timeout = if app().playing { 8 } else { 2000 };
-            MsgWaitForMultipleObjects(None, false, timeout, QS_ALLINPUT);
+            let a = app();
+            match (a.frame_timer, a.frame_timer_on) {
+                (Some(timer), true) => MsgWaitForMultipleObjects(Some(&[timer]), false, INFINITE, QS_ALLINPUT),
+                (None, true) => MsgWaitForMultipleObjects(None, false, 8, QS_ALLINPUT),
+                _ => MsgWaitForMultipleObjects(None, false, INFINITE, QS_ALLINPUT),
+            };
         }
     }
 }

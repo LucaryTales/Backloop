@@ -14,12 +14,12 @@ Fond d'écran vidéo animé et léger pour Windows 11, écrit en Rust.
 ## Installer
 
 1. Télécharge `Backloop.zip` dans la [dernière release](../../releases/latest).
-2. Décompresse-le et double-clique sur `Installer.bat`.
+2. Décompresse-le et double-clique sur `Install.bat`.
 
 Backloop est copié dans `%LOCALAPPDATA%\Programs\Backloop`, ajouté au menu Démarrer et lancé avec Windows.
 Aucun droit administrateur n'est nécessaire.
 
-Pour le retirer, lance `Desinstaller.bat`. Tes vidéos et tes réglages sont conservés.
+Pour le retirer, lance `Uninstall.bat`. Tes vidéos et tes réglages sont conservés.
 
 ## Utiliser
 
@@ -49,4 +49,4 @@ Formats : mp4, mkv, webm, mov, wmv, avi, m4v (ceux que Windows sait lire). Une v
 cargo build --release
 ```
 
-L'exe est dans `target\release\Backloop.exe`. Pour une release, le copier dans `installeur\` et zipper ce dossier.
+L'exe est dans `target\release\Backloop.exe`. Pour une release, le copier dans `installer\` et zipper ce dossier.
