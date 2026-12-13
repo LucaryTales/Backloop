@@ -7,6 +7,8 @@ A lightweight animated video wallpaper for Windows 11, written in Rust.
 - One looping video per screen, decoded by the graphics card (Media Foundation and Direct3D 11).
 - Drawn behind the desktop icons.
 - Pauses on its own when a window is active, only in full screen (games, movies), or never.
+- A screen hidden by a maximized window is always paused, and so is everything when the display is off or battery saver is on.
+- Videos fill the screen without stretching (centred crop). Screens showing the same video share one decoder.
 - About 160 MB of RAM for two 1080p screens, 0% CPU while paused.
 - A single 360 KB exe with no dependencies.
 - English and French, following the Windows language (can be changed in the menu).
@@ -50,3 +52,5 @@ cargo build --release
 ```
 
 The exe is in `target\release\Backloop.exe`. For a release, copy it into `installer\` and zip that folder.
+
+Run `Backloop.exe --write-icon <file.ico>` to export the icon (the installer uses it for the Start menu shortcut).

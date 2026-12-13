@@ -7,6 +7,8 @@ Fond d'écran vidéo animé et léger pour Windows 11, écrit en Rust.
 - Une vidéo en boucle par écran, décodée par la carte graphique (Media Foundation et Direct3D 11).
 - Affichée derrière les icônes du bureau.
 - Se met en pause toute seule dès qu'une fenêtre est active, seulement en plein écran (jeux, films), ou jamais.
+- Un écran caché par une fenêtre agrandie est toujours en pause, et tout s'arrête quand l'écran est éteint ou que l'économiseur de batterie est actif.
+- Les vidéos remplissent l'écran sans être déformées (recadrage centré). Les écrans qui affichent la même vidéo partagent un seul décodeur.
 - Environ 160 Mo de RAM pour deux écrans 1080p, 0 % de processeur en pause.
 - Un seul exe de 360 Ko, sans dépendance.
 - En français et en anglais, selon la langue de Windows (modifiable dans le menu).
@@ -50,3 +52,5 @@ cargo build --release
 ```
 
 L'exe est dans `target\release\Backloop.exe`. Pour une release, le copier dans `installer\` et zipper ce dossier.
+
+`Backloop.exe --write-icon <fichier.ico>` exporte l'icône (l'installeur s'en sert pour le raccourci du menu Démarrer).
