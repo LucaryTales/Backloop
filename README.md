@@ -53,4 +53,4 @@ cargo build --release
 
 The exe is in `target\release\Backloop.exe`. For a release, copy it into `installer\` and zip that folder.
 
-Run `Backloop.exe --write-icon <file.ico>` to export the icon (the installer uses it for the Start menu shortcut).
+Then run `target\release\Backloop.exe --embed-icon installer\Backloop.exe` to put the icon inside the copy (no extra tool needed).

@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{BeginUpdateResourceW, EndUpdateResourceW, GetModuleHandleW, UpdateResourceW};
 use windows::Win32::System::Power::{RegisterPowerSettingNotification, POWERBROADCAST_SETTING};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
@@ -680,47 +680,61 @@ unsafe fn make_icon() -> HICON {
     icon
 }
 
-/// Writes a multi-size .ico file (used by the installer for the Start menu shortcut).
-fn write_ico(path: &Path) -> std::io::Result<()> {
-    let sizes = [16usize, 20, 24, 32, 40, 48, 64, 128, 256];
-    let mut images: Vec<Vec<u8>> = Vec::new();
-    for &n in &sizes {
-        let px = icon_pixels(n);
-        let mask_row = ((n + 31) / 32) * 4;
-        let mut img = Vec::with_capacity(40 + n * n * 4 + mask_row * n);
-        for v in [40u32, n as u32, (n * 2) as u32] {
-            img.extend_from_slice(&v.to_le_bytes());
-        }
-        img.extend_from_slice(&1u16.to_le_bytes()); // planes
-        img.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
-        img.extend_from_slice(&[0u8; 24]); // compression, size, resolution, colours
-        for y in (0..n).rev() {
-            for x in 0..n {
-                img.extend_from_slice(&px[y * n + x].to_le_bytes());
+// 256 px is left out: it would double the exe size, and Windows scales 128 px up nicely.
+const ICON_SIZES: [usize; 8] = [16, 20, 24, 32, 40, 48, 64, 128];
+
+/// One icon image per size, as stored in exe resources (BMP header + pixels + mask).
+fn icon_images() -> Vec<(usize, Vec<u8>)> {
+    ICON_SIZES
+        .iter()
+        .map(|&n| {
+            let px = icon_pixels(n);
+            let mask_row = ((n + 31) / 32) * 4;
+            let mut img = Vec::with_capacity(40 + n * n * 4 + mask_row * n);
+            for v in [40u32, n as u32, (n * 2) as u32] {
+                img.extend_from_slice(&v.to_le_bytes());
             }
-        }
-        img.extend(std::iter::repeat(0u8).take(mask_row * n));
-        images.push(img);
-    }
-    let mut out = Vec::new();
-    out.extend_from_slice(&[0, 0, 1, 0]);
-    out.extend_from_slice(&(sizes.len() as u16).to_le_bytes());
-    let mut offset = 6 + 16 * sizes.len();
-    for (i, &n) in sizes.iter().enumerate() {
-        let dim = if n >= 256 { 0 } else { n as u8 };
-        out.extend_from_slice(&[dim, dim, 0, 0]);
-        out.extend_from_slice(&1u16.to_le_bytes());
-        out.extend_from_slice(&32u16.to_le_bytes());
-        out.extend_from_slice(&(images[i].len() as u32).to_le_bytes());
-        out.extend_from_slice(&(offset as u32).to_le_bytes());
-        offset += images[i].len();
-    }
-    for img in images {
-        out.extend(img);
-    }
-    std::fs::write(path, out)
+            img.extend_from_slice(&1u16.to_le_bytes()); // planes
+            img.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
+            img.extend_from_slice(&[0u8; 24]); // compression, size, resolution, colours
+            for y in (0..n).rev() {
+                for x in 0..n {
+                    img.extend_from_slice(&px[y * n + x].to_le_bytes());
+                }
+            }
+            img.extend(std::iter::repeat(0u8).take(mask_row * n));
+            (n, img)
+        })
+        .collect()
 }
 
+/// Icon group directory entry (the resource id follows it).
+fn icon_dir_entry(out: &mut Vec<u8>, n: usize, len: usize) {
+    let dim = if n >= 256 { 0 } else { n as u8 };
+    out.extend_from_slice(&[dim, dim, 0, 0]);
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&(len as u32).to_le_bytes());
+}
+
+/// Puts the icon inside another copy of the exe, so Explorer and the taskbar show it. Used when packaging a release.
+fn embed_icon(exe: &Path) -> Result<()> {
+    let images = icon_images();
+    let make_id = |id: usize| PCWSTR(id as *const u16);
+    unsafe {
+        let path = wide(&exe.to_string_lossy());
+        let h = BeginUpdateResourceW(PCWSTR(path.as_ptr()), false)?;
+        let mut group = vec![0, 0, 1, 0];
+        group.extend_from_slice(&(images.len() as u16).to_le_bytes());
+        for (i, (n, img)) in images.iter().enumerate() {
+            UpdateResourceW(h, RT_ICON, make_id(i + 1), 0, Some(img.as_ptr() as _), img.len() as u32)?;
+            icon_dir_entry(&mut group, *n, img.len());
+            group.extend_from_slice(&((i + 1) as u16).to_le_bytes());
+        }
+        UpdateResourceW(h, RT_GROUP_ICON, make_id(1), 0, Some(group.as_ptr() as _), group.len() as u32)?;
+        EndUpdateResourceW(h, false)
+    }
+}
 // ---------------------------------------------------------------- tray icon and menu
 
 unsafe fn tray(add: bool, balloon: Option<&str>) {
@@ -1020,12 +1034,11 @@ unsafe extern "system" fn wall_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    // Used by the installer to give the Start menu shortcut its icon.
-    if let Some(i) = args.iter().position(|a| a == "--write-icon") {
-        if let Some(p) = args.get(i + 1) {
-            let _ = write_ico(Path::new(p));
-        }
-        return;
+    // Packaging helper: embed the icon into another copy of the exe.
+
+    if let Some(i) = args.iter().position(|a| a == "--embed-icon") {
+        let ok = args.get(i + 1).map_or(false, |p| embed_icon(Path::new(p)).is_ok());
+        std::process::exit(if ok { 0 } else { 1 });
     }
     // "--attendre" is the startup flag of versions up to 1.2.
     let at_startup = args.iter().any(|a| a == "--startup" || a == "--attendre");
